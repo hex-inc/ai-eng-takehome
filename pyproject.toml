@@ -28,6 +28,8 @@ dependencies = [
 [project.scripts]
 evaluate = "evaluation.evaluate:main"
 interactive = "interactive:main"
+traces = "evaluation.trace_viewer:main"
+check-setup = "framework.check_setup:main"
 
 [tool.ty.environment]
 python-version = "3.13"

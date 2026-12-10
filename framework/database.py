@@ -19,6 +19,63 @@ from sqlglot.errors import ParseError
 
 # Path to the consolidated database file
 DATABASE_PATH = Path(__file__).parent.parent / "hecks.duckdb"
+DATABASE_ZIP_PATH = DATABASE_PATH.with_name("hecks.duckdb.zip")
+
+_LFS_POINTER_PREFIX = b"version https://git-lfs"
+
+
+class DatabaseNotReadyError(Exception):
+    """Raised when hecks.duckdb is missing or cannot be opened."""
+
+
+def check_database(
+    database_path: Path = DATABASE_PATH,
+    zip_path: Path = DATABASE_ZIP_PATH,
+) -> int:
+    """Confirm the database file is in place and opens.
+
+    Returns:
+        The number of schemas in the database.
+
+    Raises:
+        DatabaseNotReadyError: With the commands that fix the problem.
+    """
+    if not database_path.is_file():
+        if zip_path.is_file():
+            with open(zip_path, "rb") as f:
+                is_lfs_pointer = f.read(len(_LFS_POINTER_PREFIX)) == _LFS_POINTER_PREFIX
+            if is_lfs_pointer:
+                raise DatabaseNotReadyError(
+                    f"{zip_path.name} is a Git LFS pointer, not the real archive. "
+                    "Git LFS was not installed when you cloned. Run:\n"
+                    "  brew install git-lfs   # or see https://git-lfs.com\n"
+                    "  git lfs install\n"
+                    "  git lfs pull\n"
+                    f"  unzip {zip_path.name}"
+                )
+            raise DatabaseNotReadyError(
+                f"{database_path.name} is missing. Run:\n  unzip {zip_path.name}"
+            )
+        raise DatabaseNotReadyError(
+            f"Neither {database_path.name} nor {zip_path.name} is in the repository root. "
+            "Run `git lfs pull` and then `unzip hecks.duckdb.zip`."
+        )
+
+    try:
+        conn = duckdb.connect(str(database_path), read_only=True)
+    except duckdb.Error as e:
+        raise DatabaseNotReadyError(
+            f"{database_path.name} exists but DuckDB cannot open it ({e}). "
+            f"Delete it and run `unzip {zip_path.name}` again."
+        ) from e
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT table_schema) FROM information_schema.tables "
+            "WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row[0]) if row else 0
 
 @dataclass
 class QueryValidationResult:
@@ -89,6 +146,9 @@ def execute_query(query: str) -> QueryExecutionResult:
     """
     try:
         conn = duckdb.connect(str(DATABASE_PATH), read_only=True)
+    except duckdb.Error as e:
+        return QueryExecutionResult(dataframe=None, error_message=f"DuckDB error: {e}")
+    try:
         result = conn.execute(query)
         df = pl.DataFrame(result.fetch_arrow_table())
         return QueryExecutionResult(dataframe=df)

@@ -11,6 +11,9 @@ wheels/
 # Virtual environments
 .venv
 
+# API keys
+.env
+
 # Evaluation trace logs
 logs/
 

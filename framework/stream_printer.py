@@ -86,9 +86,9 @@ class StreamPrinter:
                     name = event.data.get("name", "unknown")
                     result = event.data.get("result", "")
                     # Truncate long results for display
-                    display_result = (
-                        result[:1000] + "\n...(truncated for display)" if len(result) > 1000 else result
-                    )
+                    display_result = result
+                    if len(result) > 1000:
+                        display_result = result[:1000] + "\n...(truncated for display)"
                     self.console.print(escape(f"[Tool Result] {name}:"), style="green")
                     self.console.print(escape(display_result))
 

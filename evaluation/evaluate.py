@@ -7,10 +7,13 @@ to the create_tools function.
 This script runs the agent against evaluation datasets and reports results
 with a visual progress indicator.
 
+The OpenRouter API key comes from OPENROUTER_API_KEY in your environment or in a
+.env file at the repository root. You can also pass --api-key.
+
 Usage:
-    uv run evaluate --api-key YOUR_API_KEY --concurrency 16
-    uv run evaluate --api-key YOUR_API_KEY --split easy
-    uv run evaluate --api-key YOUR_API_KEY --split both
+    uv run evaluate --concurrency 16
+    uv run evaluate --split easy
+    uv run evaluate --split both
 
 You can also run the script with the --verbose flag to see detailed progress.
 
@@ -18,6 +21,18 @@ The --split flag controls which evaluation set to run:
     - "easy": Run only the easy evaluation cases
     - "hard": Run only the hard evaluation cases (default)
     - "both": Run both easy and hard evaluation cases
+
+To iterate quickly, run a subset of a split:
+    uv run evaluate --limit 12             # 12 cases sampled across the split
+    uv run evaluate --limit 12 --seed 7    # a different sample of 12
+    uv run evaluate --filter airline       # cases that mention "airline"
+
+--limit draws a random sample because neighbouring cases in the eval files cover the
+same schema, so the first N cases are not representative. The sample is the same every
+time for a given --seed (default 0), which lets you compare runs.
+
+Every run saves its traces under logs/run_<timestamp>/ and writes traces.html there,
+a page that shows each step the agent took for every case.
 
 To customize the tools available to the agent, modify the `create_tools()`
 function below.
@@ -27,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import threading
 import time
@@ -46,9 +62,10 @@ from rich.table import Table
 from rich.text import Text
 
 from evaluation.compare import loosely_compare_dataframes
+from evaluation.trace_viewer import build_report
 from framework.agent import ANSWER_SUBMITTED_PREFIX, Agent, AgentEvent, EventType, Tool
-from framework.database import execute_query
-from framework.llm import OpenRouterConfig, TokenUsage
+from framework.database import DatabaseNotReadyError, check_database, execute_query
+from framework.llm import MissingApiKeyError, OpenRouterConfig, TokenUsage, resolve_api_key
 from tools.submit_answer import SUBMIT_ANSWER
 
 # =============================================================================
@@ -254,6 +271,40 @@ def load_eval_cases(eval_file: Path) -> list[EvalCase]:
     with open(eval_file) as f:
         data = json.load(f)
     return [EvalCase(prompt=item["prompt"], gold_query=item["query"]) for item in data]
+
+
+def select_cases(
+    cases: list[EvalCase],
+    *,
+    limit: int | None = None,
+    seed: int = 0,
+    text_filter: str | None = None,
+) -> list[EvalCase]:
+    """Pick the subset of cases to run.
+
+    Args:
+        cases: All cases in the split, in file order.
+        limit: If set, run a random sample of this many cases. Neighbouring cases in
+            the eval files cover the same schema, so a sample is more representative
+            than the first N cases.
+        seed: Seed for the sample. The same seed always picks the same cases.
+        text_filter: If set, keep only cases whose prompt or gold query contains this
+            text (case-insensitive). The filter applies before the limit.
+
+    Returns:
+        The selected cases, in file order.
+    """
+    selected = list(enumerate(cases))
+    if text_filter:
+        needle = text_filter.lower()
+        selected = [
+            (i, c)
+            for i, c in selected
+            if needle in c.prompt.lower() or needle in c.gold_query.lower()
+        ]
+    if limit is not None and 0 <= limit < len(selected):
+        selected = sorted(random.Random(seed).sample(selected, limit), key=lambda pair: pair[0])
+    return [c for _, c in selected]
 
 
 def extract_submitted_answer_from_events(
@@ -600,8 +651,10 @@ def evaluate_split(
     api_key: str,
     concurrency: int = 1,
     log_dir: Path | None = None,
-    max_cases: int | None = None,
+    limit: int | None = None,
     verbose: bool = False,
+    seed: int = 0,
+    text_filter: str | None = None,
 ) -> EvalSplitResults:
     """Run evaluation on a single split.
 
@@ -612,21 +665,25 @@ def evaluate_split(
         api_key: OpenRouter API key.
         concurrency: Number of parallel evaluations to run.
         log_dir: Optional directory to save agent traces to.
-        max_cases: Optional limit on the number of cases to run.
+        limit: Optional number of cases to sample from the split.
         verbose: Whether to enable verbose logging.
+        seed: Seed for the sample that --limit draws.
+        text_filter: Optional text that a case's prompt or gold query must contain.
 
     Returns:
         EvalSplitResults containing all results for this split.
     """
     split_name = eval_file.stem
-    cases = load_eval_cases(eval_file)
+    all_cases = load_eval_cases(eval_file)
+    cases = select_cases(all_cases, limit=limit, seed=seed, text_filter=text_filter)
 
-    # Limit cases if max_cases is specified
-    if max_cases is not None and max_cases < len(cases):
-        cases = cases[:max_cases]
-        split_name = f"{split_name} (first {max_cases})"
+    if len(cases) < len(all_cases):
+        split_name = f"{split_name} ({len(cases)} of {len(all_cases)})"
 
     split_results = EvalSplitResults(name=split_name)
+    if not cases:
+        console.print(f"[yellow]No cases in {eval_file.name} match --filter.[/yellow]")
+        return split_results
 
     # Set up logging for this split
     split_log_dir: Path | None = None
@@ -940,8 +997,29 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--api-key",
-        required=True,
-        help="OpenRouter API key",
+        default=None,
+        help=(
+            "OpenRouter API key (default: OPENROUTER_API_KEY from the environment "
+            "or the .env file)"
+        ),
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Run a random sample of this many cases from each split (default: all cases)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Seed for the sample that --limit draws (default: 0)",
+    )
+    parser.add_argument(
+        "--filter",
+        default=None,
+        metavar="TEXT",
+        help="Run only cases whose prompt or gold query contains TEXT (case-insensitive)",
     )
     parser.add_argument(
         "--concurrency",
@@ -968,6 +1046,13 @@ def main() -> None:
     """Main entry point for the evaluation script."""
     args = parse_args()
     console = Console()
+
+    try:
+        api_key = resolve_api_key(args.api_key)
+        check_database()
+    except (MissingApiKeyError, DatabaseNotReadyError) as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(1)
 
     console.print("[bold]SQL Agent Evaluation[/bold]")
     console.print("[dim]Loading tools and preparing agent...[/dim]\n")
@@ -996,7 +1081,6 @@ def main() -> None:
             data_dir / "evals_easy.json",
             data_dir / "evals_hard.json",
         ]
-    max_cases = None
 
     # Filter to existing files
     eval_files = [f for f in eval_files if f.exists()]
@@ -1013,11 +1097,13 @@ def main() -> None:
                 tools,
                 eval_file,
                 console,
-                args.api_key,
+                api_key,
                 args.concurrency,
                 log_dir,
-                max_cases,
+                args.limit,
                 args.verbose,
+                seed=args.seed,
+                text_filter=args.filter,
             )
             all_results.append(results)
         except KeyboardInterrupt:
@@ -1026,9 +1112,13 @@ def main() -> None:
         except Exception as e:
             console.print(f"[red]Error evaluating {eval_file.name}: {e}[/red]")
 
-        # Print final summary
-        if all_results:
-            print_summary(all_results, console, verbose=args.verbose)
+    # Print final summary
+    if all_results:
+        print_summary(all_results, console, verbose=args.verbose)
+
+    report = build_report(log_dir)
+    console.print("\nTo read the agent's steps for each case, open:")
+    console.print(report.resolve().as_uri(), soft_wrap=True)
 
 
 if __name__ == "__main__":
