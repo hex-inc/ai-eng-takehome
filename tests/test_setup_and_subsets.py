@@ -27,6 +27,12 @@ def test_limit_samples_reproducibly_and_keeps_file_order() -> None:
     assert first != select_cases(CASES, limit=5, seed=2)
 
 
+@pytest.mark.parametrize("limit", [0, -1])
+def test_limit_below_one_is_rejected(limit: int) -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        select_cases(CASES, limit=limit)
+
+
 def test_filter_matches_prompt_or_gold_query_before_limit() -> None:
     assert select_cases(CASES, text_filter="QUESTION 7") == [CASES[7]]
     by_schema = select_cases(CASES, text_filter="s1.t")

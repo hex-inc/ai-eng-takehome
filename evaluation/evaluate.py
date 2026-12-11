@@ -294,6 +294,8 @@ def select_cases(
     Returns:
         The selected cases, in file order.
     """
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
     selected = list(enumerate(cases))
     if text_filter:
         needle = text_filter.lower()
@@ -302,7 +304,7 @@ def select_cases(
             for i, c in selected
             if needle in c.prompt.lower() or needle in c.gold_query.lower()
         ]
-    if limit is not None and 0 <= limit < len(selected):
+    if limit is not None and limit < len(selected):
         selected = sorted(random.Random(seed).sample(selected, limit), key=lambda pair: pair[0])
     return [c for _, c in selected]
 
@@ -990,6 +992,17 @@ def print_summary(
                         render_comparison_failure(result, console)
 
 
+def _positive_int(value: str) -> int:
+    """Parse a command-line integer that must be 1 or greater."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
+    return number
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -1005,7 +1018,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--limit",
-        type=int,
+        type=_positive_int,
         default=None,
         help="Run a random sample of this many cases from each split (default: all cases)",
     )

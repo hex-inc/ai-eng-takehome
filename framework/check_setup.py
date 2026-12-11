@@ -22,9 +22,13 @@ from framework.llm import (
 def _check_api_key(api_key: str) -> str | None:
     """Send one small request to OpenRouter. Returns an error message, or None if it worked."""
     client = OpenRouterClient(OpenRouterConfig(api_key=api_key, max_tokens=64))
+    finish_reason: str | None = None
     try:
-        for _ in client.chat_completion_stream([{"role": "user", "content": "Reply with OK."}]):
-            pass
+        for chunk in client.chat_completion_stream(
+            [{"role": "user", "content": "Reply with OK."}]
+        ):
+            if chunk.finish_reason:
+                finish_reason = chunk.finish_reason
     except httpx.HTTPStatusError as e:
         status = e.response.status_code
         if status in (401, 403):
@@ -34,6 +38,12 @@ def _check_api_key(api_key: str) -> str | None:
         return f"Could not reach OpenRouter ({e})."
     finally:
         client.close()
+    # OpenRouter can report a provider error inside an HTTP 200 stream. The client
+    # skips those packets, so a stream that never finishes normally is a failure.
+    if finish_reason is None:
+        return "OpenRouter accepted the request but returned no completion. Try again."
+    if finish_reason == "error":
+        return "OpenRouter's provider returned an error during the completion. Try again."
     return None
 
 
