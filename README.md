@@ -58,6 +58,10 @@ appropriate answers to as many of the given HARD questions as possible!
 Be careful not to overfit, though! They have a held-out test set that will be
 used to evaluate your agent's performance.
 
+If you are doing this exercise live in a one-hour interview, read
+[LIVE_INTERVIEW.md](LIVE_INTERVIEW.md) for the rules and follow [SETUP.md](SETUP.md)
+before the call. The rest of this README still applies as background.
+
 ## Rules
 
 - You're strongly encouraged to take no more than four hours here. More than
@@ -75,7 +79,19 @@ used to evaluate your agent's performance.
 
 ## Getting Started
 
+[SETUP.md](SETUP.md) has the same steps in more detail, with fixes for common problems.
+
+You need [Git LFS](https://git-lfs.com) and
+[uv](https://docs.astral.sh/uv/getting-started/installation/). Install both before you
+clone:
+
+```bash
+brew install git-lfs uv
+git lfs install
+```
+
 The duckdb database file is included in this repository via Git LFS as `hecks.duckdb.zip`.
+If you cloned before installing Git LFS, run `git lfs pull` to download the real file.
 After cloning the repository, you'll need to unzip it:
 
 ```bash
@@ -90,6 +106,9 @@ domain guides as the sources for your answers.
 
 Additionally, you'll need an OpenRouter API Key.
 Your recruiter will provision you with a key to use for the week.
+Copy `.env.example` to `.env` and paste the key after `OPENROUTER_API_KEY=`. Git ignores
+`.env`. You can also export `OPENROUTER_API_KEY` or pass `--api-key` to any command.
+The key is only for the agent in this repository, not for your editor.
 
 Install the dependencies with uv:
 
@@ -97,10 +116,16 @@ Install the dependencies with uv:
 uv sync
 ```
 
-Once you have the duckdb file and the OpenRouter API Key, you can run the following command to start the agent:
+Check that the database opens and the key works:
 
 ```bash
-uv run interactive --api-key YOUR_API_KEY
+uv run check-setup
+```
+
+Then start the agent:
+
+```bash
+uv run interactive
 ```
 
 This will start the agent in a REPL-like environment.
@@ -108,15 +133,37 @@ You can enter natural language questions, and the agent will respond.
 You can exit the REPL-like environment by typing "quit".
 You can start a new conversation by typing "reset".
 
+When the agent submits SQL, the REPL runs it and shows the result. If your question is
+one of the eval cases, the REPL also scores the answer against the gold query. Type
+`/eval 3` to ask hard case 3 in a fresh conversation, or `/eval easy 3` for easy case 3.
+
 ## Evaluation
 
 To evaluate your agent, you can run the following command:
 
 ```bash
-uv run evaluate --api-key YOUR_API_KEY --concurrency 16
+uv run evaluate --concurrency 16
 ```
 
 This will run the agent against the evaluation dataset and report the results.
+It runs the hard set by default. Pass `--split easy` or `--split both` for the others.
+
+To iterate faster, run a subset:
+
+```bash
+uv run evaluate --limit 12             # 12 cases sampled from across the set
+uv run evaluate --limit 12 --seed 7    # a different sample of 12
+uv run evaluate --filter airline       # cases whose prompt or gold query mentions "airline"
+```
+
+`--limit` draws a random sample because neighbouring cases in the eval files cover the
+same schema, so the first N cases are not representative. A given `--seed` (default 0)
+always picks the same cases, which lets you compare one run with the next.
+
+Each run saves a JSON trace per case under `logs/run_<timestamp>/` and writes
+`traces.html` in the same directory. The run prints a link to that page. It shows each
+step the agent took for every case: its thinking, its tool calls and what the tools
+returned. Run `uv run traces --open` to rebuild and open the page for the latest run.
 
 ## Goal
 

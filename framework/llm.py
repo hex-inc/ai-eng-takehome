@@ -6,8 +6,10 @@ streaming chat completions with tool calling.
 
 import json
 import logging
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -43,6 +45,49 @@ def _is_retryable_error(exception: BaseException) -> bool:
 
 
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+API_KEY_ENV_VAR = "OPENROUTER_API_KEY"
+ENV_FILE = Path(__file__).parent.parent / ".env"
+
+
+class MissingApiKeyError(Exception):
+    """Raised when no OpenRouter API key can be found."""
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    """Read KEY=VALUE pairs from a .env file. Returns {} if the file is missing."""
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip().removeprefix("export ").strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def resolve_api_key(cli_value: str | None = None, env_file: Path = ENV_FILE) -> str:
+    """Find the OpenRouter API key.
+
+    Checks, in order: the --api-key flag, the OPENROUTER_API_KEY environment
+    variable, and OPENROUTER_API_KEY in the .env file at the repository root.
+
+    Raises:
+        MissingApiKeyError: If none of those places has a key.
+    """
+    key = (
+        cli_value
+        or os.environ.get(API_KEY_ENV_VAR)
+        or _read_env_file(env_file).get(API_KEY_ENV_VAR)
+    )
+    if not key:
+        raise MissingApiKeyError(
+            f"No OpenRouter API key found. Add a line `{API_KEY_ENV_VAR}=your-key` to "
+            f"{env_file}, or export {API_KEY_ENV_VAR}, or pass --api-key."
+        )
+    return key
 
 
 @dataclass
