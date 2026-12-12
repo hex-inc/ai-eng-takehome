@@ -6,12 +6,16 @@ OpenRouter API key works, and tells you how to fix whatever is missing.
 """
 
 import sys
+from contextlib import closing
 
 import httpx
+from openrouter.components import ChatUserMessage
+from openrouter.errors import OpenRouterError
 from rich.console import Console
 
 from framework.database import DatabaseNotReadyError, check_database
 from framework.llm import (
+    CompletionError,
     MissingApiKeyError,
     OpenRouterClient,
     OpenRouterConfig,
@@ -21,29 +25,20 @@ from framework.llm import (
 
 def _check_api_key(api_key: str) -> str | None:
     """Send one small request to OpenRouter. Returns an error message, or None if it worked."""
-    client = OpenRouterClient(OpenRouterConfig(api_key=api_key, max_tokens=64))
-    finish_reason: str | None = None
+    config = OpenRouterConfig(api_key=api_key, max_tokens=64)
     try:
-        for chunk in client.chat_completion_stream(
-            [{"role": "user", "content": "Reply with OK."}]
-        ):
-            if chunk.finish_reason:
-                finish_reason = chunk.finish_reason
-    except httpx.HTTPStatusError as e:
-        status = e.response.status_code
-        if status in (401, 403):
-            return f"OpenRouter rejected the key (HTTP {status}). Check that you copied all of it."
-        return f"OpenRouter returned HTTP {status}."
+        with closing(OpenRouterClient(config)) as client:
+            client.chat_completion([ChatUserMessage(role="user", content="Reply with OK.")])
+    except OpenRouterError as e:
+        if e.status_code in (401, 403):
+            return f"OpenRouter rejected the key (HTTP {e.status_code}). Check that you copied it."
+        if e.status_code == 200:
+            return "OpenRouter returned an invalid completion. Try again."
+        return f"OpenRouter returned HTTP {e.status_code}."
     except httpx.HTTPError as e:
         return f"Could not reach OpenRouter ({e})."
-    finally:
-        client.close()
-    # OpenRouter can report a provider error inside an HTTP 200 stream. The client
-    # skips those packets, so a stream that never finishes normally is a failure.
-    if finish_reason is None:
-        return "OpenRouter accepted the request but returned no completion. Try again."
-    if finish_reason == "error":
-        return "OpenRouter's provider returned an error during the completion. Try again."
+    except CompletionError as e:
+        return str(e)
     return None
 
 

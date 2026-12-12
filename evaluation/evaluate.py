@@ -48,6 +48,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
@@ -642,7 +643,8 @@ def _run_single_eval_worker(
     # Each worker creates its own agent to avoid shared state
     llm_config = OpenRouterConfig(api_key=api_key)
     agent = Agent(config=llm_config, tools=tools)
-    result = run_single_eval(agent, case, eval_config)
+    with closing(agent.client):
+        result = run_single_eval(agent, case, eval_config)
     return case_index, result
 
 
@@ -704,7 +706,7 @@ def evaluate_split(
         agent = Agent(config=llm_config, tools=tools)
         eval_config = EvalConfig(verbose=verbose, log_dir=split_log_dir)
 
-        with Live(
+        with closing(agent.client), Live(
             create_status_table(split_name, [], len(cases)),
             console=console,
             refresh_per_second=4,

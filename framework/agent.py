@@ -1,14 +1,23 @@
-"""Agent framework for autonomous task execution with tool calling.
-
-This module implements an agent that uses the OpenRouter API for LLM inference,
-supporting streaming responses, tool calling, and reasoning token display.
-"""
+"""Run an OpenRouter agent and report its model turns and tool calls as events."""
 
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
+
+from openrouter.components import (
+    ChatAssistantMessage,
+    ChatChoice,
+    ChatContentText,
+    ChatFunctionToolTypedDict,
+    ChatMessages,
+    ChatSystemMessage,
+    ChatToolCall,
+    ChatToolMessage,
+    ChatUserMessage,
+    ReasoningDetailText,
+)
 
 from framework.llm import OpenRouterClient, OpenRouterConfig, TokenUsage
 
@@ -79,16 +88,6 @@ class ToolCall:
 
 
 @dataclass
-class Message:
-    """Represents a message in the conversation."""
-
-    role: str  # "system", "user", "assistant", or "tool"
-    content: str | None = None
-    tool_calls: list[dict[str, Any]] | None = None  # For assistant messages with tool calls
-    tool_call_id: str | None = None  # For tool result messages
-
-
-@dataclass
 class ContextCompressionSettings:
     """Settings for context compression to reduce token usage."""
 
@@ -101,43 +100,15 @@ class ContextCompressionSettings:
 class Conversation:
     """Represents a conversation between the agent and the user."""
 
-    messages: list[Message] = field(default_factory=list)
+    messages: list[ChatMessages] = field(default_factory=list)
 
     def to_api_format(
-        self,
-        compression: ContextCompressionSettings | None = None,
-    ) -> list[dict[str, Any]]:
-        """Convert the conversation to OpenAI-compatible API format.
-
-        Args:
-            compression: Optional compression settings. If enabled, older tool
-                results are truncated and duplicate consecutive tool calls are
-                deduplicated.
-        """
-        messages_to_convert = self.messages
-
-        if compression and compression.enabled:
-            messages_to_convert = _compress_messages(
-                self.messages,
-                keep_recent=compression.keep_recent,
-                max_chars=compression.max_chars,
-            )
-
-        result: list[dict[str, Any]] = []
-        for message in messages_to_convert:
-            msg: dict[str, Any] = {"role": message.role}
-
-            if message.content is not None:
-                msg["content"] = message.content
-
-            if message.tool_calls is not None:
-                msg["tool_calls"] = message.tool_calls
-
-            if message.tool_call_id is not None:
-                msg["tool_call_id"] = message.tool_call_id
-
-            result.append(msg)
-        return result
+        self, compression: ContextCompressionSettings | None = None
+    ) -> list[ChatMessages]:
+        """Return the conversation with optional compression of earlier tool results."""
+        if not compression or not compression.enabled:
+            return self.messages.copy()
+        return _compress_messages(self.messages, compression.keep_recent, compression.max_chars)
 
 
 def _truncate_tool_result(content: str, max_chars: int) -> str:
@@ -154,87 +125,44 @@ def _truncate_tool_result(content: str, max_chars: int) -> str:
 
 
 def _compress_messages(
-    messages: list[Message],
+    messages: list[ChatMessages],
     keep_recent: int,
     max_chars: int,
-) -> list[Message]:
-    """Compress messages by truncating old tool results and deduplicating.
-
-    Applies two optimizations:
-    1. Truncates tool results older than keep_recent to max_chars
-    2. Removes duplicate consecutive tool calls with identical results
-    """
-    # Find all tool message indices (for determining which are "recent")
-    tool_indices: list[int] = [
-        i for i, m in enumerate(messages) if m.role == "tool"
-    ]
-
-    # Indices of tool messages to keep in full (the most recent ones)
-    recent_tool_indices = set(tool_indices[-keep_recent:]) if tool_indices else set()
-
-    # Build compressed message list
-    result: list[Message] = []
-    seen_tool_calls: dict[str, str] = {}  # (name, args_json) -> full result
+) -> list[ChatMessages]:
+    """Truncate older text results and replace duplicate results from identical tool calls."""
+    tool_indices = [i for i, msg in enumerate(messages) if isinstance(msg, ChatToolMessage)]
+    recent = set(tool_indices[-keep_recent:])
+    result: list[ChatMessages] = []
+    calls: dict[str, tuple[str, str]] = {}
+    seen_results: dict[tuple[str, str], str] = {}
 
     for i, msg in enumerate(messages):
-        if msg.role == "tool":
-            # Check for deduplication: same tool call with same result
-            # Find the corresponding assistant message's tool call
-            tool_key: str | None = None
-            for j in range(i - 1, -1, -1):
-                assistant_tool_calls = messages[j].tool_calls
-                if messages[j].role == "assistant" and assistant_tool_calls:
-                    for tc in assistant_tool_calls:
-                        if tc.get("id") == msg.tool_call_id:
-                            name = tc.get("function", {}).get("name", "")
-                            args = tc.get("function", {}).get("arguments", "")
-                            tool_key = f"{name}:{args}"
-                            break
-                    break
+        if isinstance(msg, ChatAssistantMessage):
+            # Match each tool result to the function and arguments that produced it.
+            for call in msg.tool_calls or []:
+                calls[call.id] = (call.function.name, call.function.arguments)
 
-            # Deduplicate: if we've seen this exact call before with same result
-            if tool_key and msg.content:
-                if tool_key in seen_tool_calls:
-                    prev_content = seen_tool_calls[tool_key]
-                    if prev_content == msg.content:
-                        # Skip this duplicate - but we need to keep the message
-                        # structure for the API, so mark it as deduplicated
-                        result.append(
-                            Message(
-                                role=msg.role,
-                                content="[Duplicate call - see earlier result]",
-                                tool_call_id=msg.tool_call_id,
-                            )
-                        )
-                        continue
-                seen_tool_calls[tool_key] = msg.content
-
-            # Truncate if not in recent set
-            if i not in recent_tool_indices and msg.content:
-                result.append(
-                    Message(
-                        role=msg.role,
-                        content=_truncate_tool_result(msg.content, max_chars),
-                        tool_call_id=msg.tool_call_id,
-                    )
-                )
-            else:
-                result.append(msg)
-        else:
-            result.append(msg)
+        if isinstance(msg, ChatToolMessage) and isinstance(msg.content, str) and msg.content:
+            key = calls.get(msg.tool_call_id)
+            content = msg.content
+            if key is not None and seen_results.get(key) == content:
+                content = "[Duplicate call - see earlier result]"
+            elif i not in recent:
+                content = _truncate_tool_result(content, max_chars)
+            if key is not None:
+                seen_results[key] = msg.content
+            # Keep the full result in the original conversation.
+            msg = msg.model_copy(update={"content": content})
+        result.append(msg)
 
     return result
 
 
 class Agent:
-    """Implements a tiny, generic agent framework.
+    """Run a single model with an extensible set of tools through OpenRouter."""
 
-    Built on top of the OpenRouter API client.
-
-    Only supports a single model, streaming, and an extensible tool set.
-    """
-
-    def __init__(self, config: OpenRouterConfig, tools: dict[str, Tool]):
+    def __init__(self, config: OpenRouterConfig, tools: dict[str, Tool]) -> None:
+        """Start a conversation with the configured model and tools."""
         self.config = config
         self.tools: dict[str, Tool] = tools  # mapping from tool name to tool object
         self.client: OpenRouterClient = OpenRouterClient(config)
@@ -246,7 +174,7 @@ class Agent:
         )
         self.reset_conversation()
 
-    def _get_tool_definitions(self) -> list[dict[str, Any]]:
+    def _get_tool_definitions(self) -> list[ChatFunctionToolTypedDict]:
         """Get tool definitions in OpenAI-compatible format."""
         return [
             {
@@ -276,71 +204,34 @@ class Agent:
         except Exception as e:
             return f"Error executing {tool_call.name}: {e}"
 
-    def _generate_response(self, conversation: Conversation) -> Iterator[AgentEvent]:
-        """Generate a response from the model, streaming the events out."""
-        yield AgentEvent(type=EventType.GENERATION_START)
-
-        messages = conversation.to_api_format(compression=self._compression)
-        tools = self._get_tool_definitions() if self.tools else None
-
-        full_content = ""
-        tool_calls: list[dict[str, Any]] = []
-        in_thinking = False
-        finish_reason: str | None = None
-        usage: TokenUsage | None = None
-
-        for chunk in self.client.chat_completion_stream(messages, tools):
-            # Handle reasoning/thinking tokens
-            if chunk.reasoning_details:
-                for detail in chunk.reasoning_details:
-                    if detail.get("type") == "reasoning.text":
-                        text = detail.get("text", "")
-                        if text:
-                            if not in_thinking:
-                                in_thinking = True
-                                yield AgentEvent(type=EventType.THINKING_START)
-                            yield AgentEvent(
-                                type=EventType.THINKING_CHUNK,
-                                data={"chunk": text},
-                            )
-
-            # Handle regular content
-            if chunk.content:
-                # Close thinking block if we were in it
-                if in_thinking:
-                    in_thinking = False
-                    yield AgentEvent(type=EventType.THINKING_END)
-
-                full_content += chunk.content
-                yield AgentEvent(
-                    type=EventType.RESPONSE_CHUNK,
-                    data={"chunk": chunk.content},
-                )
-
-            # Handle tool calls (accumulated at the end)
-            if chunk.tool_calls:
-                tool_calls = chunk.tool_calls
-
-            if chunk.finish_reason:
-                finish_reason = chunk.finish_reason
-
-            # Capture usage data (comes in final chunk)
-            if chunk.usage:
-                usage = chunk.usage
-
-        # Close thinking if still open
-        if in_thinking:
+    def _response_events(
+        self, choice: ChatChoice, content: str, usage: TokenUsage
+    ) -> Iterator[AgentEvent]:
+        """Emit a completed turn using the event format shared by the REPL and saved traces."""
+        message = choice.message
+        thinking = "".join(
+            part.text
+            for part in message.reasoning_details or []
+            if isinstance(part, ReasoningDetailText) and isinstance(part.text, str)
+        )
+        if not thinking and isinstance(message.reasoning, str):
+            thinking = message.reasoning
+        if thinking:
+            yield AgentEvent(type=EventType.THINKING_START)
+            yield AgentEvent(type=EventType.THINKING_CHUNK, data={"chunk": thinking})
             yield AgentEvent(type=EventType.THINKING_END)
+        if content:
+            yield AgentEvent(type=EventType.RESPONSE_CHUNK, data={"chunk": content})
 
-        event_data: dict[str, Any] = {
-            "full_response": full_content,
-            "tool_calls": tool_calls,
-            "finish_reason": finish_reason,
-        }
-        if usage:
-            event_data["usage"] = usage
-
-        yield AgentEvent(type=EventType.GENERATION_END, data=event_data)
+        yield AgentEvent(
+            type=EventType.GENERATION_END,
+            data={
+                "full_response": content,
+                "tool_calls": [call.model_dump() for call in message.tool_calls or []],
+                "finish_reason": choice.finish_reason,
+                "usage": usage,
+            },
+        )
 
     def _get_system_message(self) -> str:
         """Get the system message for the agent."""
@@ -357,9 +248,9 @@ class Agent:
         )
 
     def run(self, prompt: str) -> Iterator[AgentEvent]:
-        """Run the agent with streaming output, from the user's natural language prompt."""
+        """Run model turns and tools for the prompt, yielding events as each step completes."""
         # Add the new user message to the ongoing conversation
-        self.conversation.messages.append(Message(role="user", content=prompt))
+        self.conversation.messages.append(ChatUserMessage(role="user", content=prompt))
 
         # Track cumulative token usage across all iterations
         total_usage = TokenUsage()
@@ -367,21 +258,19 @@ class Agent:
         for iteration in range(self.config.max_iterations):
             yield AgentEvent(type=EventType.ITERATION_START, data={"iteration": iteration + 1})
 
-            full_response = ""
-            tool_calls_data: list[dict[str, Any]] = []
+            yield AgentEvent(type=EventType.GENERATION_START)
+            choice, usage = self.client.chat_completion(
+                self.conversation.to_api_format(self._compression),
+                self._get_tool_definitions() or None,
+            )
+            total_usage += usage
+            message = choice.message
+            full_response = _response_text(message)
+            yield from self._response_events(choice, full_response, usage)
 
-            for event in self._generate_response(self.conversation):
-                yield event
-                if event.type == EventType.GENERATION_END:
-                    full_response = event.data.get("full_response", "")
-                    tool_calls_data = event.data.get("tool_calls", [])
-                    # Accumulate token usage
-                    if "usage" in event.data and event.data["usage"]:
-                        total_usage = total_usage + event.data["usage"]
-
-            # Parse tool calls from the structured response
-            tool_calls = _parse_tool_calls_from_api(tool_calls_data)
-
+            # Preserve provider-specific reasoning and tool call IDs across turns.
+            self.conversation.messages.append(message)
+            tool_calls = _parse_tool_calls_from_api(message.tool_calls or [])
             if not tool_calls:
                 # Check if this is an empty response (model just stopped)
                 is_empty_response = not full_response or not full_response.strip()
@@ -401,10 +290,7 @@ class Agent:
                               "- injecting continuation prompt")
 
                     self.conversation.messages.append(
-                        Message(role="assistant", content=full_response if full_response else "")
-                    )
-                    self.conversation.messages.append(
-                        Message(
+                        ChatUserMessage(
                             role="user",
                             content=(
                                 "You must use the submit_answer TOOL to submit your "
@@ -417,9 +303,6 @@ class Agent:
                     continue
 
                 # Non-empty response without tool calls - agent is done
-                self.conversation.messages.append(
-                    Message(role="assistant", content=full_response)
-                )
                 yield AgentEvent(
                     type=EventType.AGENT_COMPLETE,
                     data={"response": full_response, "usage": total_usage},
@@ -427,15 +310,6 @@ class Agent:
                 return
 
             yield AgentEvent(type=EventType.TOOL_CALL_START, data={"count": len(tool_calls)})
-
-            # Save assistant message with tool calls
-            self.conversation.messages.append(
-                Message(
-                    role="assistant",
-                    content=full_response if full_response else None,
-                    tool_calls=tool_calls_data,
-                )
-            )
 
             for tool_call in tool_calls:
                 yield AgentEvent(
@@ -454,7 +328,7 @@ class Agent:
 
                 # Add tool result message with tool_call_id
                 self.conversation.messages.append(
-                    Message(
+                    ChatToolMessage(
                         role="tool",
                         content=tool_result,
                         tool_call_id=tool_call.id,
@@ -484,22 +358,26 @@ class Agent:
         """Reset the conversation to the initial state (with system message)."""
         self.conversation = Conversation()
         self.conversation.messages.append(
-            Message(role="system", content=self._get_system_message())
+            ChatSystemMessage(role="system", content=self._get_system_message())
         )
 
 
-def _parse_tool_calls_from_api(tool_calls_data: list[dict[str, Any]]) -> list[ToolCall]:
-    """Parse tool calls from OpenAI-compatible API response format."""
+def _response_text(message: ChatAssistantMessage) -> str:
+    """Extract text from a plain or multipart assistant response."""
+    if isinstance(message.content, str):
+        return message.content
+    if isinstance(message.content, list):
+        return "".join(part.text for part in message.content if isinstance(part, ChatContentText))
+    return ""
+
+
+def _parse_tool_calls_from_api(tool_calls_data: list[ChatToolCall]) -> list[ToolCall]:
+    """Decode function arguments and report invalid JSON to the model as a tool error."""
     tool_calls: list[ToolCall] = []
 
     for tc in tool_calls_data:
-        tc_id = tc.get("id", "")
-        function = tc.get("function", {})
-        name = function.get("name", "")
-        arguments_str = function.get("arguments", "{}")
-
         try:
-            arguments = json.loads(arguments_str)
+            arguments = json.loads(tc.function.arguments)
             error = None
         except json.JSONDecodeError as e:
             # Don't print to stdout, return error in ToolCall
@@ -508,8 +386,8 @@ def _parse_tool_calls_from_api(tool_calls_data: list[dict[str, Any]]) -> list[To
 
         tool_calls.append(
             ToolCall(
-                id=tc_id,
-                name=name,
+                id=tc.id,
+                name=tc.function.name,
                 arguments=arguments,
                 error=error,
             )
