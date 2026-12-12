@@ -12,7 +12,8 @@ description = "Agent Framework for SQL operations"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "httpx>=0.28.0",
+    "httpx>=0.28.1",
+    "openrouter>=1.3.280,<2",
     "polars>=1.0.0",
     "rich>=13.0.0",
     "connectorx>=0.3.0",
@@ -21,7 +22,6 @@ dependencies = [
     "duckdb>=1.0.0",
     "pandas>=2.0.0",
     "tqdm>=4.67.1",
-    "tenacity>=8.0.0",
     "tiktoken>=0.12.0",
 ]
 

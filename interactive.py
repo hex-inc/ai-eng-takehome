@@ -2,7 +2,7 @@
 """Interactive REPL for your agent framework.
 
 This script provides a command-line interface to interact with your agent,
-allowing you to enter prompts and receive streaming responses.
+showing the agent's completed responses, tool calls and results.
 
 When the agent submits an answer, the REPL runs the submitted SQL and shows the
 result. If the question is one of the eval cases, the REPL also scores the answer
@@ -13,6 +13,7 @@ against that case's gold query, the same way `uv run evaluate` does. Type
 import argparse
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 from rich.console import Console
@@ -51,10 +52,7 @@ def create_agent(api_key: str) -> Agent:
     Returns:
         Configured Agent instance.
     """
-    config = OpenRouterConfig(
-        api_key=api_key,
-        # Defaults to gpt-oss-120b on Cerebras
-    )
+    config = OpenRouterConfig(api_key=api_key)
     tools = create_tools()
     return Agent(config=config, tools=tools)
 
@@ -228,10 +226,18 @@ def main() -> None:
 
     print_welcome(console)
 
-    console.print("\n[dim]Connecting to OpenRouter...[/dim]")
     agent = create_agent(api_key)
-    console.print("[green]Connected successfully![/green]\n")
+    with closing(agent.client):
+        _run_session(agent, eval_splits, printer, console)
 
+
+def _run_session(
+    agent: Agent,
+    eval_splits: dict[str, list[EvalCase]],
+    printer: StreamPrinter,
+    console: Console,
+) -> None:
+    """Read prompts and show each model turn and tool result until the user exits."""
     while True:
         try:
             # Get user input
@@ -269,7 +275,7 @@ def main() -> None:
             else:
                 case = find_eval_case(user_input, eval_splits)
 
-            # Run the agent on the user input and stream the response
+            # Show model turns and tool events as the agent runs.
             console.print()
             submitted: list[str] = []
             events = capture_submission(agent.run(user_input), submitted)

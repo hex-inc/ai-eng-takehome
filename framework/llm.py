@@ -1,50 +1,20 @@
-"""OpenRouter API client for LLM inference.
+"""Configuration and non-streaming chat completions for the OpenRouter agent."""
 
-This module provides a client for the OpenRouter API, supporting
-streaming chat completions with tool calling.
-"""
-
-import json
-import logging
 import os
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import httpx
-from tenacity import (
-    Retrying,
-    retry_if_exception,
-    stop_after_attempt,
-    wait_exponential,
+from openrouter import OpenRouter
+from openrouter.components import (
+    ChatChoice,
+    ChatFunctionToolTypedDict,
+    ChatMessages,
+    ChatRequestReasoningTypedDict,
+    ProviderPreferencesTypedDict,
 )
-
-# Set up logging for rate limit retries (logs to stderr when retrying)
-_logger = logging.getLogger(__name__)
-if not _logger.handlers:
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
-    _logger.setLevel(logging.WARNING)
-
-
-def _is_rate_limit_error(exception: BaseException) -> bool:
-    """Check if the exception is a rate limit (429) error."""
-    if isinstance(exception, httpx.HTTPStatusError):
-        return exception.response.status_code == 429
-    return False
-
-
-def _is_read_timeout_error(exception: BaseException) -> bool:
-    """Check if the exception is a read timeout error."""
-    return isinstance(exception, httpx.ReadTimeout)
-
-
-def _is_retryable_error(exception: BaseException) -> bool:
-    """Check if the exception is retryable (rate limit or read timeout)."""
-    return _is_rate_limit_error(exception) or _is_read_timeout_error(exception)
-
-
-OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+from openrouter.types import UNSET
+from openrouter.utils import BackoffStrategy, RetryConfig
 
 API_KEY_ENV_VAR = "OPENROUTER_API_KEY"
 ENV_FILE = Path(__file__).parent.parent / ".env"
@@ -92,23 +62,17 @@ def resolve_api_key(cli_value: str | None = None, env_file: Path = ENV_FILE) -> 
 
 @dataclass
 class OpenRouterConfig:
-    """Configuration for the OpenRouter API client.
-
-    Defaults to gpt-oss-120b on Cerebras provider.
-    """
+    """Model, routing and context settings shared by the interactive agent and evals."""
 
     model: str = "openai/gpt-oss-120b:nitro"
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     max_tokens: int = 100000
     temperature: float = 0.6
     max_iterations: int = 30
-    # Provider routing - no restriction by default
-    provider: dict[str, Any] = field(default_factory=dict)
-    # Reasoning configuration
-    reasoning: dict[str, Any] | None = None
-    # Timeout for receiving first token (also applies between subsequent chunks)
-    # If no data is received within this time, the request will timeout
-    first_token_timeout: float = 10.0
+    provider: ProviderPreferencesTypedDict = field(default_factory=ProviderPreferencesTypedDict)
+    reasoning: ChatRequestReasoningTypedDict | None = None
+    # A non-streaming request can wait for the entire completion before receiving data.
+    response_timeout: float = 120.0
     # Context compression settings (reduces token usage on long conversations)
     compress_context: bool = False  # Enable context compression
     compress_keep_recent: int = 3  # Number of recent tool results to keep in full
@@ -135,187 +99,66 @@ class TokenUsage:
         )
 
 
-@dataclass
-class StreamChunk:
-    """A single chunk from a streaming response."""
-
-    content: str | None = None
-    tool_calls: list[dict[str, Any]] | None = None
-    reasoning_details: list[dict[str, Any]] | None = None
-    finish_reason: str | None = None
-    usage: TokenUsage | None = None
+class CompletionError(Exception):
+    """Raised when OpenRouter returns no completed choice or reports a provider error."""
 
 
 class OpenRouterClient:
-    """Client for the OpenRouter API with streaming support."""
+    """Send complete chat turns through one reusable OpenRouter SDK client."""
 
     def __init__(self, config: OpenRouterConfig) -> None:
-        """Initialize the client with configuration."""
-        self.config = config
+        """Configure separate timeouts for connecting and waiting for a model response."""
         if not config.api_key:
             raise ValueError("OpenRouter API key is required")
 
-        self._client = httpx.Client(
-            timeout=httpx.Timeout(
-                300.0,  # Overall timeout
-                connect=30.0,  # Connection establishment timeout
-                read=config.first_token_timeout,  # Time to wait for data between chunks
+        self.config = config
+        self._http = httpx.Client(timeout=httpx.Timeout(config.response_timeout, connect=10.0))
+        self._client = OpenRouter(
+            api_key=config.api_key,
+            client=self._http,
+            http_referer="https://github.com/hex-inc/ai-eng-takehome",
+            x_open_router_title="Hex Takehome Agent",
+            retry_config=RetryConfig(
+                strategy="backoff",
+                backoff=BackoffStrategy(
+                    initial_interval=1_000,
+                    max_interval=8_000,
+                    exponent=2,
+                    max_elapsed_time=30_000,
+                ),
+                retry_connection_errors=True,
+                status_codes_override=["429", "5XX"],
             ),
-            headers={
-                "Authorization": f"Bearer {config.api_key}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/hex-inc/takehome",
-                "X-Title": "Hex Takehome Agent",
-            },
         )
 
-    def _build_request_body(
+    def chat_completion(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        stream: bool = True,
-    ) -> dict[str, Any]:
-        """Build the request body for the API call."""
-        body: dict[str, Any] = {
-            "model": self.config.model,
-            "messages": messages,
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
-            "stream": stream,
-        }
-
-        # Request usage data in streaming mode (OpenAI-compatible extension)
-        if stream:
-            body["stream_options"] = {"include_usage": True}
-
-        if tools:
-            body["tools"] = tools
-            body["tool_choice"] = "auto"
-
-        if self.config.provider:
-            body["provider"] = self.config.provider
-
-        if self.config.reasoning:
-            body["reasoning"] = self.config.reasoning
-
-        return body
-
-    def chat_completion_stream(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-    ) -> Iterator[StreamChunk]:
-        """Make a streaming chat completion request.
-
-        Yields StreamChunk objects as they arrive via SSE.
-        """
-        body = self._build_request_body(messages, tools, stream=True)
-
-        # Use Retrying for retryable errors (rate limits, read timeouts) with streaming
-        retryer = Retrying(
-            retry=retry_if_exception(_is_retryable_error),
-            stop=stop_after_attempt(5),
-            wait=wait_exponential(multiplier=1, min=1, max=60),
-            reraise=True,
+        messages: list[ChatMessages],
+        tools: list[ChatFunctionToolTypedDict] | None = None,
+    ) -> tuple[ChatChoice, TokenUsage]:
+        """Return the first completed choice and its request's token counts."""
+        result = self._client.chat.send(
+            model=self.config.model,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto" if tools else None,
+            max_tokens=self.config.max_tokens,
+            temperature=self.config.temperature,
+            provider=self.config.provider or UNSET,
+            reasoning=self.config.reasoning,
+            stream=False,
         )
+        if not result.choices or result.choices[0].finish_reason is None:
+            raise CompletionError("OpenRouter returned no completed choice. Try again.")
+        choice = result.choices[0]
+        if choice.finish_reason == "error":
+            raise CompletionError("OpenRouter's provider returned a completion error. Try again.")
 
-        try:
-            for attempt in retryer:
-                with attempt:
-                    with self._client.stream(
-                        "POST", OPENROUTER_API_URL, json=body
-                    ) as response:
-                        response.raise_for_status()
-
-                        # Accumulated tool call data (streamed incrementally)
-                        tool_calls_buffer: dict[int, dict[str, Any]] = {}
-
-                        for line in response.iter_lines():
-                            # Skip empty lines and comments
-                            if not line or line.startswith(":"):
-                                continue
-
-                            # SSE format: "data: {json}"
-                            if not line.startswith("data: "):
-                                continue
-
-                            data_str = line[6:]  # Remove "data: " prefix
-
-                            # Handle stream end
-                            if data_str == "[DONE]":
-                                break
-
-                            try:
-                                data = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-
-                            # Extract from choices[0].delta
-                            choices = data.get("choices", [])
-                            if not choices:
-                                continue
-
-                            choice = choices[0]
-                            delta = choice.get("delta", {})
-                            finish_reason = choice.get("finish_reason")
-
-                            chunk = StreamChunk(finish_reason=finish_reason)
-
-                            # Content
-                            if "content" in delta and delta["content"]:
-                                chunk.content = delta["content"]
-
-                            # Reasoning details
-                            if "reasoning_details" in delta and delta["reasoning_details"]:
-                                chunk.reasoning_details = delta["reasoning_details"]
-
-                            # Tool calls (accumulated incrementally)
-                            if "tool_calls" in delta and delta["tool_calls"]:
-                                for tc in delta["tool_calls"]:
-                                    idx = tc.get("index", 0)
-                                    if idx not in tool_calls_buffer:
-                                        tool_calls_buffer[idx] = {
-                                            "id": tc.get("id", ""),
-                                            "type": "function",
-                                            "function": {"name": "", "arguments": ""},
-                                        }
-
-                                    if "id" in tc and tc["id"]:
-                                        tool_calls_buffer[idx]["id"] = tc["id"]
-
-                                    if "function" in tc:
-                                        func = tc["function"]
-                                        if "name" in func and func["name"]:
-                                            tool_calls_buffer[idx]["function"][
-                                                "name"
-                                            ] = func["name"]
-                                        if "arguments" in func:
-                                            tool_calls_buffer[idx]["function"][
-                                                "arguments"
-                                            ] += func["arguments"]
-
-                            # When finish_reason is set, include accumulated tool calls
-                            if finish_reason == "tool_calls" and tool_calls_buffer:
-                                chunk.tool_calls = [
-                                    tool_calls_buffer[i]
-                                    for i in sorted(tool_calls_buffer.keys())
-                                ]
-
-                            # Parse usage data if present (comes in final chunk)
-                            if "usage" in data and data["usage"]:
-                                usage_data = data["usage"]
-                                chunk.usage = TokenUsage(
-                                    prompt_tokens=usage_data.get("prompt_tokens", 0),
-                                    completion_tokens=usage_data.get(
-                                        "completion_tokens", 0
-                                    ),
-                                )
-
-                            yield chunk
-        except KeyboardInterrupt:
-            # Re-raise to allow proper cleanup at higher levels
-            raise
+        usage = TokenUsage()
+        if result.usage:
+            usage = TokenUsage(result.usage.prompt_tokens, result.usage.completion_tokens)
+        return choice, usage
 
     def close(self) -> None:
-        """Close the HTTP client."""
-        self._client.close()
+        """Close the HTTP connection pool supplied to the SDK."""
+        self._http.close()
